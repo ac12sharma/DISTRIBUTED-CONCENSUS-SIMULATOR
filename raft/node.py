@@ -49,7 +49,7 @@ from .rpc import (
     StatusResponse,
     send_message,
 )
-from .state_machine import KeyValueStateMachine
+from .state_machine import KeyValueStateMachine, StateMachineError
 
 #: How often the ticker wakes up to check timers.  Small enough to be responsive,
 #: large enough not to busy-spin.
@@ -83,6 +83,7 @@ class RaftNode:
         election_timeout_max_ms: int = config.ELECTION_TIMEOUT_MAX_MS,
         heartbeat_interval_ms: int = config.HEARTBEAT_INTERVAL_MS,
         rpc_timeout_ms: int = config.RPC_TIMEOUT_MS,
+        client_timeout_ms: int = 2000,
         rng_seed: Optional[int] = None,
     ) -> None:
         """Create (but do not start) a node.
@@ -96,6 +97,7 @@ class RaftNode:
             election_timeout_max_ms: Upper bound of the randomized election timeout.
             heartbeat_interval_ms: Interval at which a leader sends heartbeats.
             rpc_timeout_ms: Per-RPC reply timeout.
+            client_timeout_ms: How long a client command blocks for commit.
             rng_seed: Optional seed for reproducible election-timeout jitter.
         """
         if node_id not in peers:
@@ -131,10 +133,19 @@ class RaftNode:
 
         # --- concurrency primitives --------------------------------------
         self._lock = threading.RLock()
+        # One condition variable, layered on the same lock, wakes both the
+        # applier thread (when commit_index advances) and any client request
+        # blocked waiting for its entry to commit.
+        self._commit_cond = threading.Condition(self._lock)
         self._stop = threading.Event()
         self._election_deadline = 0.0
         self._next_heartbeat = 0.0
+        self._client_timeout = client_timeout_ms / 1000.0
+        # Results of applied commands, keyed by log index, so a blocked client
+        # request can return what its command actually produced.
+        self._applied_results: dict[int, str] = {}
         self._ticker_thread: Optional[threading.Thread] = None
+        self._applier_thread: Optional[threading.Thread] = None
         self._server = RpcServer(self._address, self._dispatch, name=f"node{node_id}")
 
         self._log = get_logger(f"raft.node.{node_id}")
@@ -152,6 +163,10 @@ class RaftNode:
             target=self._ticker_loop, name=f"node{self.id}-ticker", daemon=True
         )
         self._ticker_thread.start()
+        self._applier_thread = threading.Thread(
+            target=self._applier_loop, name=f"node{self.id}-applier", daemon=True
+        )
+        self._applier_thread.start()
         log_fields(
             self._log,
             logging.INFO,
@@ -162,11 +177,15 @@ class RaftNode:
         )
 
     def stop(self) -> None:
-        """Stop the ticker and RPC server (graceful shutdown)."""
+        """Stop the ticker, applier and RPC server (graceful shutdown)."""
         self._stop.set()
+        with self._commit_cond:
+            self._commit_cond.notify_all()  # wake the applier so it can exit
         self._server.stop()
         if self._ticker_thread is not None:
             self._ticker_thread.join(timeout=1.0)
+        if self._applier_thread is not None:
+            self._applier_thread.join(timeout=1.0)
         log_fields(self._log, logging.INFO, "node stopped", node=self.id)
 
     # ------------------------------------------------------------------ #
@@ -278,7 +297,31 @@ class RaftNode:
             if start_election:
                 self._start_election()
             if send_heartbeat:
-                self._broadcast_heartbeat()
+                self._broadcast_append_entries()
+
+    def _applier_loop(self) -> None:
+        """Apply committed-but-not-yet-applied entries to the state machine.
+
+        Sleeps on the commit condition until ``commit_index`` outpaces
+        ``last_applied``, then applies entries strictly in order.  Each result is
+        cached by index so a blocked client request can retrieve exactly what its
+        command produced, and waiters are woken once the batch is applied.
+        """
+        while not self._stop.is_set():
+            with self._commit_cond:
+                while not self._stop.is_set() and self.last_applied >= self.commit_index:
+                    self._commit_cond.wait(timeout=0.2)
+                if self._stop.is_set():
+                    return
+                while self.last_applied < self.commit_index:
+                    self.last_applied += 1
+                    entry = self.log.get(self.last_applied)
+                    try:
+                        result = self.state_machine.apply(entry.command)
+                    except StateMachineError as exc:
+                        result = f"ERROR: {exc}"
+                    self._applied_results[entry.index] = result
+                self._commit_cond.notify_all()
 
     def _start_election(self) -> None:
         """Begin a new election: bump the term, vote for self, solicit votes."""
@@ -330,12 +373,13 @@ class RaftNode:
                 if len(granted) >= self._majority() and self.role == Role.CANDIDATE:
                     self._become_leader()
 
-    def _broadcast_heartbeat(self) -> None:
-        """Send a heartbeat (empty AppendEntries) to every peer in parallel.
+    def _broadcast_append_entries(self) -> None:
+        """Fan out an AppendEntries round to every peer in parallel.
 
-        Heartbeats both suppress follower election timeouts and let a leader
-        discover a higher term (whereupon it steps down).  The replication step
-        later reuses this same fan-out to carry real log entries.
+        Each peer is sent whatever entries it is missing (starting at its
+        ``next_index``); a fully caught-up peer simply receives an empty
+        heartbeat.  The same fan-out drives both periodic heartbeats and the
+        immediate replication kicked off by a new client command.
         """
         with self._lock:
             if self.role != Role.LEADER:
@@ -343,24 +387,31 @@ class RaftNode:
             term = self.current_term
         for peer_id in self._other_ids():
             threading.Thread(
-                target=self._send_append_entries,
+                target=self._replicate_to,
                 args=(peer_id, term),
-                name=f"node{self.id}-hb-{peer_id}",
+                name=f"node{self.id}-rep-{peer_id}",
                 daemon=True,
             ).start()
 
-    def _send_append_entries(self, peer_id: int, term: int) -> None:
-        """Send a single (currently empty) AppendEntries to ``peer_id``."""
+    def _replicate_to(self, peer_id: int, term: int) -> None:
+        """Run one AppendEntries round against a single follower.
+
+        On success the leader advances that follower's ``match_index`` and
+        re-checks whether a new commit point is reachable.  On a consistency
+        failure it rewinds ``next_index`` using the follower's conflict hint so
+        the next round resends the right slice of the log.
+        """
         with self._lock:
             if self.role != Role.LEADER or self.current_term != term:
                 return
-            prev_index = self.log.last_index
+            next_index = self.next_index.get(peer_id, self.log.last_index + 1)
+            prev_index = next_index - 1
             args = AppendEntriesRequest(
                 term=term,
                 leader_id=self.id,
                 prev_log_index=prev_index,
                 prev_log_term=self.log.term_at(prev_index),
-                entries=[],
+                entries=self.log.entries_from(next_index),
                 leader_commit=self.commit_index,
             )
         reply = send_message(self.peers[peer_id].address, args, self._rpc_timeout, self.network)
@@ -369,6 +420,48 @@ class RaftNode:
         with self._lock:
             if reply.term > self.current_term:
                 self._update_term(reply.term)
+                return
+            if self.role != Role.LEADER or self.current_term != term:
+                return  # stale reply; we are no longer the leader of this term
+            if reply.success:
+                self.match_index[peer_id] = max(self.match_index.get(peer_id, 0), reply.match_index)
+                self.next_index[peer_id] = self.match_index[peer_id] + 1
+                self._advance_commit_index()
+            else:
+                # Consistency check failed: back off and retry on the next round.
+                if reply.conflict_index > 0:
+                    self.next_index[peer_id] = max(1, reply.conflict_index)
+                else:
+                    self.next_index[peer_id] = max(1, next_index - 1)
+
+    def _advance_commit_index(self) -> None:
+        """Advance ``commit_index`` to the highest index a quorum has stored.
+
+        Implements the leader commit rule from §5.3/§5.4.2: find the largest
+        ``N > commit_index`` such that a majority of ``match_index`` values reach
+        ``N`` **and** ``log[N].term == current_term``.  The term restriction is
+        the subtle safety rule -- a leader may only *directly* commit entries
+        from its own term; earlier-term entries get committed transitively once a
+        current-term entry on top of them is committed.
+        """
+        for index in range(self.log.last_index, self.commit_index, -1):
+            if self.log.term_at(index) != self.current_term:
+                continue
+            replicas = 1 + sum(
+                1 for pid in self._other_ids() if self.match_index.get(pid, 0) >= index
+            )
+            if replicas >= self._majority():
+                self.commit_index = index
+                self._commit_cond.notify_all()
+                log_fields(
+                    self._log,
+                    logging.DEBUG,
+                    "advanced commit index",
+                    node=self.id,
+                    term=self.current_term,
+                    commit_index=index,
+                )
+                break
 
     # ------------------------------------------------------------------ #
     # RPC handlers
@@ -440,6 +533,12 @@ class RaftNode:
                 self._persist()
 
             match_index = req.prev_log_index + len(req.entries)
+
+            # 5. Adopt the leader's commit point and wake the applier.
+            if req.leader_commit > self.commit_index:
+                self.commit_index = min(req.leader_commit, self.log.last_index)
+                self._commit_cond.notify_all()
+
             return AppendEntriesResponse(
                 term=self.current_term, success=True, match_index=match_index, conflict_index=0
             )
@@ -461,20 +560,53 @@ class RaftNode:
         return index
 
     def handle_client_command(self, req: ClientCommandRequest) -> ClientCommandResponse:
-        """Accept a client command (full replication added in the next step).
+        """Append a client command, replicate it and block until it commits.
 
-        For now a node only knows how to redirect the client to the leader; the
-        leader's append-and-replicate path is implemented with the replication
-        step.
+        Only a leader can serve this.  The command is appended locally, an
+        immediate replication round is kicked off, and the call then waits on the
+        commit condition until either the entry is applied (returning its result)
+        or leadership/term changes or the timeout elapses.  A non-leader replies
+        with a ``leader_hint`` so the client retries against the right node.
         """
         with self._lock:
             if self.role != Role.LEADER:
                 return ClientCommandResponse(
                     ok=False, leader_hint=self.leader_id, error="not leader"
                 )
-            return ClientCommandResponse(
-                ok=False, leader_hint=self.id, error="replication not yet enabled"
+            entry = self.log.append_command(self.current_term, req.command)
+            self._persist()
+            index = entry.index
+            term = self.current_term
+            log_fields(
+                self._log,
+                logging.INFO,
+                "accepted client command",
+                node=self.id,
+                term=term,
+                index=index,
+                command=req.command,
             )
+
+        # Push the new entry out immediately rather than waiting for the next tick.
+        self._broadcast_append_entries()
+
+        with self._commit_cond:
+            deadline = time.monotonic() + self._client_timeout
+            while True:
+                if self.role != Role.LEADER or self.current_term != term:
+                    return ClientCommandResponse(
+                        ok=False, leader_hint=self.leader_id, error="lost leadership"
+                    )
+                if self.last_applied >= index:
+                    return ClientCommandResponse(
+                        ok=True, result=self._applied_results.get(index), index=index
+                    )
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return ClientCommandResponse(
+                        ok=False, leader_hint=self.id, error="commit timeout"
+                    )
+                self._commit_cond.wait(remaining)
 
     def handle_status(self, _req: StatusRequest) -> StatusResponse:
         """Return a read-only snapshot of this node (used by the harness)."""

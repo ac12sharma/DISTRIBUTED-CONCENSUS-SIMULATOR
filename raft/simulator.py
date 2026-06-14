@@ -18,6 +18,7 @@ import tempfile
 import time
 from typing import Optional
 
+from .client import RaftClient
 from .config import PeerInfo, format_peers
 from .rpc import StatusRequest, StatusResponse, send_message
 
@@ -123,6 +124,10 @@ class Cluster:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=timeout)
+
+    def client(self, *, rpc_timeout_ms: int = 1000) -> RaftClient:
+        """Return a :class:`RaftClient` wired to this cluster's membership."""
+        return RaftClient(self.peers, rpc_timeout_ms=rpc_timeout_ms)
 
     # ------------------------------------------------------------------ #
     # Observation
