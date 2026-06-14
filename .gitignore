@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Test / tooling caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+
+# Raft runtime artifacts (persisted node state + logs)
+raft-data/
+*.state.json
+
+# Virtualenvs
+.venv/
+venv/
