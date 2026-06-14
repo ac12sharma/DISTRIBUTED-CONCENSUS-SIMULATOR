@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "distributed-consensus-simulator"
+version = "0.1.0"
+description = "A readable, local Raft consensus simulator over TCP with network fault injection."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools]
+packages = ["raft"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Integration tests boot real subprocess clusters and are marked so they can be
+# excluded with ``-m "not integration"`` when you only want the fast unit tests.
+markers = [
+    "integration: end-to-end tests that start real node processes (slower)",
+]
+addopts = "-ra"

@@ -1,0 +1,3 @@
+# Runtime has zero third-party dependencies -- the simulator uses only the
+# Python standard library.  These are development/test dependencies only.
+pytest>=8.0
